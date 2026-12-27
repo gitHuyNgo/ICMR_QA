@@ -1,7 +1,10 @@
 import base64
+from concurrent.futures import CancelledError
 from io import BytesIO
 import json
 import re
+import sys
+from threading import Condition, Event, Lock
 import time
 
 from PIL import Image
@@ -33,6 +36,14 @@ class GatewayError(RuntimeError):
 
 class GatewayRejected(GatewayError):
     pass
+
+
+_log_lock = Lock()
+
+
+def log(message, *, error=False):
+    with _log_lock:
+        print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr if error else sys.stdout, flush=True)
 
 
 def json_text(value):
@@ -109,7 +120,7 @@ def validate_verification(items, questions, prompt, sources):
     for item in items:
         index = item.get("item_index")
         if type(index) is not int or not 1 <= index <= len(questions) or index in indexed:
-            raise InvalidResponse(f"Invalid or duplicate verifier item_index {index!r}")
+            raise InvalidResponse("Invalid or duplicate verifier item_index")
         indexed[index] = item
         verdict, checks = item.get("verdict"), item.get("failed_checks")
         scope, reasoning_type = item.get("evidence_scope"), item.get("reasoning_type")
@@ -152,18 +163,154 @@ def validate_verification(items, questions, prompt, sources):
     return [indexed[i] for i in range(1, len(questions) + 1)]
 
 
+def _tag(value):
+    # Only log short metadata tokens, never response bodies, prompts or credentials.
+    if isinstance(value, (str, int)) and re.fullmatch(r"(?!sk-)[a-zA-Z0-9_.:/-]{1,80}", str(value), re.I):
+        return str(value)
+    return "unknown"
+
+
+def _choice(raw):
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise InvalidResponse("Non-JSON gateway response") from exc
+    if not isinstance(payload, dict):
+        raise InvalidResponse("Expected a chat completion object")
+    if payload.get("error"):
+        error = payload["error"]
+        if isinstance(error, dict):
+            raise InvalidResponse(f"API error type={_tag(error.get('type'))} code={_tag(error.get('code'))}")
+        raise InvalidResponse("API error without a code")
+    choices = payload.get("choices")
+    if choices == [] and "usage" in payload:
+        return None  # Optional usage-only event at the end of a stream.
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise InvalidResponse("Missing or empty choices")
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    if reason not in (None, "stop"):
+        raise InvalidResponse(f"Incomplete completion: finish_reason={_tag(reason)}")
+    return choice
+
+
+def _stream_text(lines):
+    parts = []
+    finished = False
+    for line in lines:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            finished = True
+            break
+        choice = _choice(data)
+        if choice is None:
+            continue
+        delta = choice.get("delta")
+        if delta is None and choice.get("finish_reason") == "stop":
+            finished = True
+            continue
+        if not isinstance(delta, dict):
+            raise InvalidResponse("Missing chat delta")
+        text = delta.get("content")
+        if text is not None:
+            if not isinstance(text, str):
+                raise InvalidResponse("Invalid chat delta content")
+            parts.append(text)
+        if choice.get("finish_reason") == "stop":
+            finished = True
+    if not finished:
+        raise InvalidResponse("Chat stream ended before completion")
+    return "".join(parts)
+
+
+def _completion(response):
+    media = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if media == "text/event-stream":
+        text = _stream_text(response.iter_lines())
+    else:
+        raw = response.content.lstrip()
+        if not raw:
+            raise InvalidResponse("Empty response body")
+        if raw.startswith((b"data:", b":")):
+            text = _stream_text(raw.splitlines())
+        else:
+            choice = _choice(raw)
+            message = choice.get("message") if choice is not None else None
+            if not isinstance(message, dict):
+                raise InvalidResponse("Missing chat message")
+            text = message.get("content")
+    if not nonempty_text(text):
+        raise InvalidResponse("Missing or empty chat content")
+    return text
+
+
+class RequestGate:
+    """Share capacity and gateway backoff across generation, verification and retries."""
+
+    def __init__(self, maximum):
+        self.maximum = self.limit = maximum
+        self.stopped = Event()
+        self._ready = Condition()
+        self._active = self._generation = 0
+        self._successes = self._errors = 0
+        self._resume_at = 0.0
+
+    def cancel(self):
+        with self._ready:
+            self.stopped.set()
+            self._ready.notify_all()
+
+    def acquire(self):
+        with self._ready:
+            while not self.stopped.is_set():
+                delay = self._resume_at - time.monotonic()
+                if delay <= 0 and self._active < self.limit:
+                    self._active += 1
+                    return self._generation
+                self._ready.wait(delay if delay > 0 else None)
+            raise CancelledError()
+
+    def release(self, generation, *, success, status, delay):
+        with self._ready:
+            self._active -= 1
+            if status == 429:
+                self._resume_at = max(self._resume_at, time.monotonic() + delay)
+            # Don't halve the limit repeatedly for requests from the same overloaded burst.
+            if generation == self._generation:
+                self._successes = self._successes + 1 if success else 0
+                self._errors = 0 if success else self._errors + 1
+                limit = self.limit
+                if status == 429 or self._errors >= 3:
+                    limit = max(1, limit // 2)
+                elif self._successes >= 6:
+                    limit = min(self.maximum, limit + 1)
+                if limit != self.limit:
+                    log(f"Request concurrency: {self.limit} -> {limit}", error=limit < self.limit)
+                    self.limit = limit
+                    self._generation += 1
+                    self._successes = self._errors = 0
+            self._ready.notify_all()
+
+
 class Gateway:
-    def __init__(self, base_url, api_key, timeout, attempts):
+    def __init__(self, base_url, api_key, timeout, attempts, gate):
         self.url = base_url.rstrip("/") + "/chat/completions"
+        self.gate = gate
         self.timeout = timeout
         self.attempts = attempts
         self.session = requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {api_key}"})
 
+    def close(self):
+        self.session.close()
+
     def ask(self, model, effort, prompt, image, validate, label):
         body = {
             "model": model,
             "reasoning_effort": effort,
+            "stream": effort == "high",
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": prompt},
                 {"type": "image_url", "image_url": {"url": image}},
@@ -171,22 +318,49 @@ class Gateway:
         }
         for attempt in range(1, self.attempts + 1):
             delay = min(2 ** (attempt - 1), 30)
+            prefix = f"{label} attempt={attempt}/{self.attempts} stream={body['stream']}"
+            metadata = ""
+            status = None
+            success = False
+            generation = self.gate.acquire()
             try:
-                response = self.session.post(self.url, json=body, timeout=self.timeout)
-                if response.status_code in (408, 429) or response.status_code >= 500:
-                    suggested = response.headers.get("Retry-After", "")
-                    if suggested.isdecimal():
-                        delay = max(delay, min(int(suggested), 120))
-                    raise InvalidResponse(f"HTTP {response.status_code}")
-                if not response.ok:
-                    raise GatewayRejected(f"{label}: gateway returned HTTP {response.status_code}")
-                try:
-                    content = response.json()["choices"][0]["message"]["content"]
-                except (ValueError, KeyError, IndexError, TypeError) as exc:
-                    raise InvalidResponse("Missing chat completion") from exc
-                return validate(object_array(content))
-            except (requests.ConnectionError, requests.Timeout, InvalidResponse) as exc:
+                log(f"{prefix} requesting")
+                start = time.monotonic()
+                with self.session.post(self.url, json=body, timeout=self.timeout, stream=True) as response:
+                    status = response.status_code
+                    media = response.headers.get("Content-Type", "").partition(";")[0]
+                    metadata = f" HTTP {status} type={_tag(media)}"
+                    if "X-Request-Id" in response.headers:
+                        metadata += f" request_id={_tag(response.headers['X-Request-Id'])}"
+                    if status in (408, 429) or status >= 500:
+                        suggested = response.headers.get("Retry-After", "")
+                        if suggested.isdecimal():
+                            delay = max(delay, min(int(suggested), 120))
+                        raise InvalidResponse("Temporary gateway error")
+                    if not response.ok:
+                        if (status in (400, 422) and body["stream"]
+                                and re.search(rb"\bstream(?:ing)?\b", response.content, re.I)):
+                            body["stream"] = False
+                            raise InvalidResponse("Gateway rejected streaming")
+                        raise GatewayRejected(f"{prefix}{metadata} rejected after {time.monotonic() - start:.1f}s")
+                    try:
+                        content = _completion(response)
+                    except InvalidResponse:
+                        # A proxy may buffer or drop one transport. Keep the model and inputs unchanged.
+                        body["stream"] = not body["stream"]
+                        raise
+                result = validate(object_array(content))
+                success = True
+                log(f"{prefix} response in {time.monotonic() - start:.1f}s")
+                return result
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+                    requests.exceptions.ContentDecodingError, InvalidResponse) as exc:
+                detail = str(exc) if isinstance(exc, InvalidResponse) else type(exc).__name__
+                failure = f"{prefix}{metadata} after {time.monotonic() - start:.1f}s: {detail}"
                 if attempt == self.attempts:
-                    detail = str(exc) if isinstance(exc, InvalidResponse) else type(exc).__name__
-                    raise GatewayError(f"{label}: {detail} after {attempt} attempts") from exc
-                time.sleep(delay)
+                    raise GatewayError(failure) from exc
+                log(f"{failure}; retry in {delay}s", error=True)
+            finally:
+                self.gate.release(generation, success=success, status=status, delay=delay)
+            if self.gate.stopped.wait(delay):
+                raise CancelledError()

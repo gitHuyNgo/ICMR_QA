@@ -1,5 +1,5 @@
 pyarrow==23.0.1
-huggingface_hub
+huggingface_hub[hf-xet]
 Pillow
 requests
 
